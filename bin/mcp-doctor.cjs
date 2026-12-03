@@ -18,6 +18,7 @@ function splitCsvList(value) {
 function parseArgs(argv) {
   const args = {
     json: false,
+    strict: false,
     probe: false,
     timeoutMs: 4000,
     tokenBudget: DEFAULT_TOKEN_BUDGET,
@@ -31,6 +32,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--json') args.json = true;
+    else if (a === '--strict') args.strict = true;
     else if (a === '--probe') args.probe = true;
     else if (a === '--include-disabled') args.includeDisabled = true;
     else if (a === '--help' || a === '-h') args.help = true;
@@ -63,10 +65,23 @@ function printHelp() {
       '  --token-budget <n>     Warn on schema bloat above <n> tokens (default: 5000, 0 to disable)',
       '  --include-disabled     Include disabled servers during --probe',
       '  --json                 Output machine-readable JSON report',
+      '  --strict               Exit with code 1 on errors even when --json is set',
       '  -v, --version          Show version',
       '  -h, --help             Show this help'
     ].join('\n')
   );
+}
+
+function reportHasErrors(reports) {
+  for (const r of reports) {
+    if (Array.isArray(r.errors) && r.errors.length > 0) return true;
+    for (const srv of r.servers || []) {
+      if (srv.disabled) continue;
+      if (Array.isArray(srv.findings) && srv.findings.some((f) => f.severity === 'error')) return true;
+      if (srv.probe && !srv.probe.skipped && !srv.probe.ok) return true;
+    }
+  }
+  return false;
 }
 
 async function main() {
@@ -102,7 +117,7 @@ async function main() {
         if (srv.command && !/^https?:\/\//i.test(srv.command)) {
           srv.probe = await probeStdioServer({
             command: srv.command,
-            args: srv.args,
+            args: srv._probeArgs || srv.args,
             env: srv._probeEnv || {},
             timeoutMs: args.timeoutMs
           });
@@ -124,6 +139,7 @@ async function main() {
 
   if (args.json) {
     console.log(JSON.stringify(reports, null, 2));
+    if (args.strict && reportHasErrors(reports)) process.exitCode = 1;
     return;
   }
 

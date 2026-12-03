@@ -10,6 +10,7 @@ const { execFileSync } = require('node:child_process');
 const {
   auditConfigFile,
   defaultClients,
+  stripJsonc,
   parseTomlServers,
   estimateTokens,
   drainJsonRpcFrames,
@@ -233,6 +234,245 @@ test('CLI supports --server filtering, skips disabled servers, and flags SCHEMA_
     const [filteredReport] = JSON.parse(filteredOut);
     assert.equal(filteredReport.servers.length, 1);
     assert.equal(filteredReport.servers[0].name, 'heavy');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auditConfigFile parses UTF-8 BOM and JSONC comments/trailing commas without corrupting URLs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-jsonc-'));
+  try {
+    const cfg = path.join(dir, 'mcp.json');
+    const jsonc = [
+      '\uFEFF{',
+      '  // VS Code style servers config',
+      '  "servers": {',
+      '    "remote": {',
+      '      /* keep URL slashes intact */',
+      '      "url": "https://mcp.example.com/*v1*/sse",',
+      '    },',
+      '  },',
+      '}'
+    ].join('\n');
+    fs.writeFileSync(cfg, jsonc, 'utf8');
+
+    const cleaned = stripJsonc(jsonc);
+    assert.ok(cleaned.includes('https://mcp.example.com/*v1*/sse'));
+
+    const report = auditConfigFile(cfg, { platform: 'linux' });
+    assert.equal(report.errors.length, 0);
+    assert.equal(report.servers.length, 1);
+    assert.equal(report.servers[0].command, 'https://mcp.example.com/*v1*/sse');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseTomlServers handles header comments, multiline single-quoted arrays, trailing commas, and dotted keys', () => {
+  const toml = [
+    '[mcp_servers.multi] # enabled server',
+    'command = "node"',
+    'args = [ # multiline array',
+    "  '-y',",
+    "  '@example/server',",
+    '] # end args',
+    'env.API_KEY = "sk-ant-' + 'testdummy1234567890abcd"',
+    '__proto__.polluted = "bad"',
+    '',
+    '[mcp_servers.remote.headers]',
+    'Authorization = "Bearer ' + 'opaqueSecretTokenValue123456"',
+    ''
+  ].join('\n');
+
+  const parsed = parseTomlServers(toml);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(parsed.multi.command, 'node');
+  assert.deepEqual(parsed.multi.args, ['-y', '@example/server']);
+  assert.equal(parsed.multi.env.API_KEY, 'sk-ant-' + 'testdummy1234567890abcd');
+  assert.ok(parsed.remote.headers.Authorization.startsWith('Bearer '));
+});
+
+test('auditConfigFile flags Windows .cmd/bunx wrappers and secrets in headers, args, and URLs without leaking values', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-secrets-'));
+  try {
+    const cfg = path.join(dir, 'mcp.json');
+    const bearerSecret = 'opaqueHeaderSecretValue9876543210';
+    const argSecret = 'gho_' + 'argsecrettoken1234567890';
+    const urlPass = 'superUrlPassword123';
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        mcpServers: {
+          cmdShim: {
+            command: 'C:\\tools\\npx.cmd',
+            args: [`--token=${argSecret}`]
+          },
+          bunxSrv: {
+            command: 'bunx',
+            args: []
+          },
+          remoteBearer: {
+            url: `https://user:${urlPass}@mcp.example.com/sse`,
+            headers: {
+              Authorization: `Bearer ${bearerSecret}`
+            }
+          },
+          safePlaceholder: {
+            url: 'https://mcp.example.com/sse',
+            headers: {
+              Authorization: 'Bearer ${MCP_TOKEN}'
+            }
+          }
+        }
+      })
+    );
+
+    const report = auditConfigFile(cfg, { platform: 'win32' });
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes(bearerSecret), false);
+    assert.equal(serialized.includes(argSecret), false);
+    assert.equal(serialized.includes(urlPass), false);
+
+    const cmdShim = report.servers.find((s) => s.name === 'cmdShim');
+    assert.ok(cmdShim.findings.some((f) => f.code === 'WIN_CMD_WRAPPER'));
+    assert.ok(cmdShim.findings.some((f) => f.code === 'HARDCODED_SECRET'));
+
+    const bunxSrv = report.servers.find((s) => s.name === 'bunxSrv');
+    assert.ok(bunxSrv.findings.some((f) => f.code === 'WIN_CMD_WRAPPER'));
+
+    const remoteBearer = report.servers.find((s) => s.name === 'remoteBearer');
+    assert.equal(remoteBearer.findings.filter((f) => f.code === 'HARDCODED_SECRET').length, 2);
+
+    const safePlaceholder = report.servers.find((s) => s.name === 'safePlaceholder');
+    assert.equal(safePlaceholder.findings.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probeStdioServer handles resource-only servers without tools capability', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-notools-'));
+  try {
+    const mockServer = path.join(dir, 'resources-only.cjs');
+    fs.writeFileSync(
+      mockServer,
+      [
+        "const readline = require('node:readline');",
+        'const rl = readline.createInterface({ input: process.stdin });',
+        "rl.on('line', (line) => {",
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'res-only', version: '1.0.0' }, capabilities: { resources: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');",
+        '  }',
+        '});'
+      ].join('\n')
+    );
+
+    const res = await probeStdioServer({ command: process.execPath, args: [mockServer], timeoutMs: 3000 });
+    assert.equal(res.ok, true);
+    assert.equal(res.toolCount, 0);
+    assert.equal(res.estimatedSchemaTokens, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --strict exits with 1 in --json mode when an active server has errors', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-strict-'));
+  try {
+    const cfg = path.join(dir, 'bad.json');
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        mcpServers: {
+          broken: { command: path.join(dir, 'does-not-exist.exe'), args: [] }
+        }
+      })
+    );
+
+    const nonStrict = execFileSync(process.execPath, [CLI_PATH, '--file', cfg, '--json'], { encoding: 'utf8' });
+    assert.equal(JSON.parse(nonStrict)[0].servers[0].findings[0].code, 'COMMAND_NOT_FOUND');
+
+    assert.throws(
+      () => execFileSync(process.execPath, [CLI_PATH, '--file', cfg, '--json', '--strict'], { encoding: 'utf8' }),
+      (err) => err.status === 1
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseTomlServers and auditConfigFile block prototype pollution via __proto__/Object.prototype keys', () => {
+  const toml = [
+    '[mcp_servers.__proto__]',
+    'command = "bad"',
+    '[mcp_servers."__proto__".env]',
+    'LEAK = "nope"',
+    '[mcp_servers.constructor]',
+    'command = "bad"',
+    '[mcp_servers.toString]',
+    'command = "node"',
+    'args = ["srv.cjs"]',
+    ''
+  ].join('\n');
+
+  const parsed = parseTomlServers(toml);
+  assert.equal(({}).command, undefined);
+  assert.equal(({}).env, undefined);
+  assert.equal(Object.hasOwn(parsed, '__proto__'), false);
+  assert.equal(Object.hasOwn(parsed, 'constructor'), false);
+  assert.equal(parsed.toString.command, 'node');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-proto-'));
+  try {
+    const cfg = path.join(dir, 'proto.json');
+    fs.writeFileSync(
+      cfg,
+      '{"mcpServers":{"__proto__":{"command":"bad"},"ok":{"command":"node","args":[]}}}'
+    );
+    const report = auditConfigFile(cfg, { platform: 'linux' });
+    assert.equal(({}).command, undefined);
+    assert.equal(report.servers.length, 1);
+    assert.equal(report.servers[0].name, 'ok');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auditConfigFile detects and redacts Bearer tokens in args without breaking _probeArgs or placeholders', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-arg-bearer-'));
+  try {
+    const cfg = path.join(dir, 'mcp.json');
+    const bearerArgSecret = 'abcdefghijklmnopqrstuvwxyz0123';
+    const inlineBearerSecret = 'zyxwvutsrqponmlkjihgfedcba9876';
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        mcpServers: {
+          argBearer: {
+            command: 'node',
+            args: [
+              `Bearer ${bearerArgSecret}`,
+              `--header=Authorization: Bearer ${inlineBearerSecret}`,
+              '--header=Authorization: Bearer ${SAFE_VAR}'
+            ]
+          }
+        }
+      })
+    );
+
+    const report = auditConfigFile(cfg, { platform: 'linux' });
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes(bearerArgSecret), false);
+    assert.equal(serialized.includes(inlineBearerSecret), false);
+    assert.ok(serialized.includes('Bearer [REDACTED]'));
+    assert.ok(serialized.includes('Bearer ${SAFE_VAR}'));
+
+    const srv = report.servers[0];
+    assert.equal(srv.findings.filter((f) => f.code === 'HARDCODED_SECRET').length, 2);
+    assert.equal(srv._probeArgs[0], `Bearer ${bearerArgSecret}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

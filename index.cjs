@@ -4,6 +4,7 @@ const {
   auditConfigFile,
   auditAllClients,
   defaultClients,
+  stripJsonc,
   parseTomlValue,
   parseTomlServers,
   estimateTokens
@@ -14,6 +15,7 @@ module.exports = {
   auditConfigFile,
   auditAllClients,
   defaultClients,
+  stripJsonc,
   parseTomlValue,
   parseTomlServers,
   estimateTokens,

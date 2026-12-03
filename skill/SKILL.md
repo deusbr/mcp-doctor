@@ -23,6 +23,7 @@ Use this skill when debugging failing Model Context Protocol (MCP) servers, Wind
    node bin/mcp-doctor.cjs --probe --timeout 4000 --token-budget 5000
    ```
 4. Apply fixes safely:
-   - Replace bare `npx` / `npm` / `pnpm` / `yarn` commands on Windows with `cmd` + `["/c", "npx", ...]`.
-   - Move plaintext API keys out of config files into environment references or secure vaults, and upgrade non-loopback `http://` endpoints to `https://`.
+   - Replace bare `npx` / `npm` / `pnpm` / `yarn` / `pnpx` / `bunx` and `.cmd`/`.bat` shims on Windows with `cmd` + `["/c", "<command>", ...]`.
+   - Move plaintext API keys or Bearer tokens out of `env`, `headers`, `http_headers`, `args`, or URLs into environment references or secure vaults, and upgrade non-loopback `http://` endpoints to `https://`.
+   - Use `--strict --json` in CI gates to fail with exit code `1` on configuration errors or failed probes.
    - Prune or split high-token MCP servers when `SCHEMA_TOKEN_BLOAT` / `estimatedSchemaTokens` inflates startup context.
