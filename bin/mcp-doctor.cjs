@@ -3,10 +3,11 @@
 
 const path = require('node:path');
 const { version: PKG_VERSION } = require('../package.json');
-const { auditAllClients, auditConfigFile } = require('../lib/audit.cjs');
-const { probeStdioServer } = require('../lib/probe.cjs');
+const { KNOWN_CLIENT_IDS, auditAllClients, auditConfigFile } = require('../lib/audit.cjs');
+const { probeStdioServer, probeRemoteServer } = require('../lib/probe.cjs');
 
 const DEFAULT_TOKEN_BUDGET = 5000;
+const VALID_CLIENT_SET = new Set(KNOWN_CLIENT_IDS);
 
 function splitCsvList(value) {
   return String(value || '')
@@ -15,11 +16,28 @@ function splitCsvList(value) {
     .filter(Boolean);
 }
 
+function parsePositiveInt(raw, flagName) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid value for ${flagName}: "${raw}" (expected a positive integer)`);
+  }
+  return n;
+}
+
+function parseNonNegativeInt(raw, flagName) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`Invalid value for ${flagName}: "${raw}" (expected a non-negative integer)`);
+  }
+  return n;
+}
+
 function parseArgs(argv) {
   const args = {
     json: false,
     strict: false,
     probe: false,
+    probeRemote: false,
     timeoutMs: 4000,
     tokenBudget: DEFAULT_TOKEN_BUDGET,
     includeDisabled: false,
@@ -29,23 +47,67 @@ function parseArgs(argv) {
     help: false,
     version: false
   };
+
+  const readOptionValue = (index, flag, inlineValue) => {
+    if (inlineValue !== null) {
+      if (!inlineValue) throw new Error(`Missing value for ${flag}`);
+      return { value: inlineValue, nextIndex: index };
+    }
+    if (index + 1 >= argv.length) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    const nextVal = argv[index + 1];
+    if (nextVal.startsWith('--') || nextVal === '-h' || nextVal === '-v') {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return { value: nextVal, nextIndex: index + 1 };
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === '--json') args.json = true;
-    else if (a === '--strict') args.strict = true;
-    else if (a === '--probe') args.probe = true;
-    else if (a === '--include-disabled') args.includeDisabled = true;
-    else if (a === '--help' || a === '-h') args.help = true;
-    else if (a === '--version' || a === '-v') args.version = true;
-    else if (a === '--file' && argv[i + 1]) args.file = path.resolve(argv[++i]);
-    else if (a === '--timeout' && argv[i + 1]) args.timeoutMs = Number(argv[++i]) || 4000;
-    else if (a === '--token-budget' && argv[i + 1]) {
-      const n = Number(argv[++i]);
-      args.tokenBudget = Number.isFinite(n) && n >= 0 ? n : DEFAULT_TOKEN_BUDGET;
-    } else if (a === '--client' && argv[i + 1]) {
-      args.clients.push(...splitCsvList(argv[++i]));
-    } else if (a === '--server' && argv[i + 1]) {
-      args.servers.push(...splitCsvList(argv[++i]));
+    const token = argv[i];
+    const eqIdx = token.startsWith('--') ? token.indexOf('=') : -1;
+    const flag = eqIdx !== -1 ? token.slice(0, eqIdx) : token;
+    const inlineValue = eqIdx !== -1 ? token.slice(eqIdx + 1) : null;
+
+    if (flag === '--json' && inlineValue === null) args.json = true;
+    else if (flag === '--strict' && inlineValue === null) args.strict = true;
+    else if (flag === '--probe' && inlineValue === null) args.probe = true;
+    else if (flag === '--probe-remote' && inlineValue === null) args.probeRemote = true;
+    else if (flag === '--include-disabled' && inlineValue === null) args.includeDisabled = true;
+    else if ((flag === '--help' || flag === '-h') && inlineValue === null) args.help = true;
+    else if ((flag === '--version' || flag === '-v') && inlineValue === null) args.version = true;
+    else if (flag === '--file') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      args.file = path.resolve(value);
+      i = nextIndex;
+    } else if (flag === '--timeout') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      args.timeoutMs = parsePositiveInt(value, '--timeout');
+      i = nextIndex;
+    } else if (flag === '--token-budget') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      args.tokenBudget = parseNonNegativeInt(value, '--token-budget');
+      i = nextIndex;
+    } else if (flag === '--client') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      const parsedClients = splitCsvList(value);
+      if (parsedClients.length === 0) throw new Error('Missing client id for --client');
+      for (const cid of parsedClients) {
+        const normalized = cid.toLowerCase();
+        if (!VALID_CLIENT_SET.has(normalized)) {
+          throw new Error(`Unknown client "${cid}". Valid clients: ${KNOWN_CLIENT_IDS.join(', ')}`);
+        }
+        args.clients.push(normalized);
+      }
+      i = nextIndex;
+    } else if (flag === '--server') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      const parsedServers = splitCsvList(value);
+      if (parsedServers.length === 0) throw new Error('Missing server name for --server');
+      args.servers.push(...parsedServers);
+      i = nextIndex;
+    } else {
+      throw new Error(`Unknown or invalid option: ${token}`);
     }
   }
   return args;
@@ -58,12 +120,13 @@ function printHelp() {
       '',
       'Options:',
       '  --file <path>          Audit a single JSON or TOML MCP config file',
-      '  --client <id[,id...]>  Filter clients (claude-desktop, claude-code, cursor, codex, gemini-cli, antigravity, vscode)',
+      `  --client <id[,id...]>  Filter clients (${KNOWN_CLIENT_IDS.join(', ')})`,
       '  --server <name[,...]>  Filter MCP server entries by name',
       '  --probe                Run live stdio initialize + tools/list handshakes',
+      '  --probe-remote         Probe remote http(s) MCP endpoints via Streamable HTTP',
       '  --timeout <ms>         Probe timeout per server in ms (default: 4000)',
       '  --token-budget <n>     Warn on schema bloat above <n> tokens (default: 5000, 0 to disable)',
-      '  --include-disabled     Include disabled servers during --probe',
+      '  --include-disabled     Include disabled servers during --probe / --probe-remote',
       '  --json                 Output machine-readable JSON report',
       '  --strict               Exit with code 1 on errors even when --json is set',
       '  -v, --version          Show version',
@@ -82,6 +145,20 @@ function reportHasErrors(reports) {
     }
   }
   return false;
+}
+
+function appendTokenBloatFinding(srv, tokenBudget) {
+  if (srv.probe && srv.probe.ok && tokenBudget > 0 && srv.probe.estimatedSchemaTokens > tokenBudget) {
+    const topTools = (srv.probe.tools || [])
+      .slice(0, 3)
+      .map((t) => `${t.name}(~${t.tokens})`)
+      .join(', ');
+    srv.findings.push({
+      severity: 'warn',
+      code: 'SCHEMA_TOKEN_BLOAT',
+      message: `Schema uses ~${srv.probe.estimatedSchemaTokens} tokens (budget: ${tokenBudget}). Heaviest tools: ${topTools || 'n/a'}.`
+    });
+  }
 }
 
 async function main() {
@@ -107,31 +184,40 @@ async function main() {
     }));
   }
 
-  if (args.probe) {
+  if (args.probe || args.probeRemote) {
     for (const report of reports) {
       for (const srv of report.servers) {
         if (srv.disabled && !args.includeDisabled) {
           srv.probe = { skipped: true, reason: 'disabled' };
           continue;
         }
-        if (srv.command && !/^https?:\/\//i.test(srv.command)) {
+        const targetCmd = srv._probeUrl || srv._probeCommand || srv.command;
+        const isRemoteUrl = Boolean(targetCmd && /^(?:https?|wss?):\/\//i.test(targetCmd));
+        if (isRemoteUrl) {
+          if (args.probeRemote && srv._needsEnv) {
+            // Sending unexpanded references would fail, and reading env secrets is the client's job.
+            srv.probe = { skipped: true, reason: 'env-reference' };
+          } else if (args.probeRemote) {
+            srv.probe = await probeRemoteServer({
+              url: targetCmd,
+              headers: srv._probeHeaders || {},
+              timeoutMs: args.timeoutMs
+            });
+            appendTokenBloatFinding(srv, args.tokenBudget);
+          } else {
+            srv.probe = { skipped: true, reason: 'remote-http' };
+          }
+        } else if (srv._probeUrl && !srv._hasCommand) {
+          // A "url" value is never executed as a local command.
+          srv.probe = { skipped: true, reason: 'unsupported-scheme' };
+        } else if (srv.command && args.probe) {
           srv.probe = await probeStdioServer({
-            command: srv.command,
+            command: srv._probeCommand || srv.command,
             args: srv._probeArgs || srv.args,
             env: srv._probeEnv || {},
             timeoutMs: args.timeoutMs
           });
-          if (srv.probe.ok && args.tokenBudget > 0 && srv.probe.estimatedSchemaTokens > args.tokenBudget) {
-            const topTools = (srv.probe.tools || [])
-              .slice(0, 3)
-              .map((t) => `${t.name}(~${t.tokens})`)
-              .join(', ');
-            srv.findings.push({
-              severity: 'warn',
-              code: 'SCHEMA_TOKEN_BLOAT',
-              message: `Schema uses ~${srv.probe.estimatedSchemaTokens} tokens (budget: ${args.tokenBudget}). Heaviest tools: ${topTools || 'n/a'}.`
-            });
-          }
+          appendTokenBloatFinding(srv, args.tokenBudget);
         }
       }
     }
