@@ -885,7 +885,7 @@ test('remote probe never reports server-supplied error text', async () => {
   });
 });
 
-test('CLI skips env references, never executes "url" values, and reports them as non-errors', async () => {
+test('CLI skips env references, never executes "url" values, and reports env references as non-errors', async () => {
   await withHttpServer((req, res) => res.writeHead(401).end(), async (port) => {
     await withTempDir('mcp-doctor-refs-', async (dir, write) => {
       const url = `http://127.0.0.1:${port}/mcp`;
@@ -893,12 +893,18 @@ test('CLI skips env references, never executes "url" values, and reports them as
       const toml = write('codex.toml', `[mcp_servers.a]\nurl="${url}"\nbearer_token_env_var="SOME_TOKEN"\n`);
       const json = write('refs.json', JSON.stringify({
         mcpServers: {
-          header: { url, headers: { Authorization: 'Bearer ${SOME_TOKEN}' } },
-          notUrl: { url: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'x')`] }
+          header: { url, headers: { Authorization: 'Bearer ${SOME_TOKEN}' } }
         }
       }));
-      for (const file of [toml, json]) {
-        const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, '--file', file, '--probe', '--probe-remote', '--json', '--strict'], { encoding: 'utf8' });
+      // File paths in "url" are an INVALID_URL error on POSIX (not on Windows drive paths), so no --strict here.
+      const paths = write('paths.json', JSON.stringify({
+        mcpServers: {
+          exe: { url: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'x')`] },
+          posix: { url: '/usr/bin/env' }
+        }
+      }));
+      for (const [file, extra] of [[toml, ['--strict']], [json, ['--strict']], [paths, []]]) {
+        const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, '--file', file, '--probe', '--probe-remote', '--json', ...extra], { encoding: 'utf8' });
         const probes = JSON.parse(stdout)[0].servers.map((s) => s.probe);
         assert.ok(probes.every((p) => p.skipped));
       }
