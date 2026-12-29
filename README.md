@@ -21,6 +21,23 @@ Setting up MCP servers frequently breaks due to malformed configs, Windows `npx`
 - **Live Stdio & Remote HTTP Handshake Probes (`--probe`, `--probe-remote`):** Executes `initialize` + `tools/list` over both newline-delimited JSON-RPC 2.0 and bidirectional `Content-Length`-framed stdio transports (`--probe`), plus opt-in Streamable HTTP (`application/json` and `text/event-stream`) remote MCP endpoints (`--probe-remote`). The remote probe uses the `initialize`-based revisions (`2025-03-26` to `2025-11-25`, not yet the stateless `2026-07-28` one), never follows redirects, and never reports error text sent by a remote server (only HTTP status and JSON-RPC error codes). Servers that rely on environment references (`${VAR}`, `bearer_token_env_var`, `env_http_headers`) are reported as `skipped` (`env-reference`), because `mcp-doctor` does not read your environment on their behalf. Forwards configured `env` and headers safely, skips `disabled: true` / `enabled = false` entries by default, kills the whole process tree after each stdio probe, handles resource/prompt-only servers without `capabilities.tools`, and flags `SCHEMA_TOKEN_BLOAT` above `--token-budget` (default `5000`).
 - **Portable Skill:** Includes [`skill/SKILL.md`](skill/SKILL.md) for Claude Code, Codex, and OpenBot agents.
 
+## Installation
+
+Requires Node.js >= 18. `mcp-doctor` has zero runtime dependencies and is installed from GitHub:
+
+```bash
+# As a dev dependency (CLI + library)
+npm install --save-dev github:deusbr/mcp-doctor
+npx mcp-doctor --help
+
+# Or clone and run directly
+git clone https://github.com/deusbr/mcp-doctor.git
+cd mcp-doctor
+node bin/mcp-doctor.cjs --help
+```
+
+> Note: the `mcp-doctor` package name on the npm registry belongs to a different project. Install this tool from the GitHub repository above, not from npm.
+
 ## Quick Start
 
 ```bash
@@ -47,6 +64,39 @@ node bin/mcp-doctor.cjs --file /path/to/claude_desktop_config.json --probe
 | `--strict` | Exit with code `1` on errors even when `--json` is set |
 | `-v, --version` | Show version |
 | `-h, --help` | Show this help |
+
+## Library Usage
+
+The package entry point (`index.cjs`) exports the audit and probe functions for programmatic use:
+
+```js
+const { auditConfigFile, auditAllClients } = require('mcp-doctor');
+
+// Audit one config file
+const report = auditConfigFile('/path/to/mcp.json');
+for (const err of report.errors) {
+  console.log('ERROR', err.code, err.message);
+}
+for (const server of report.servers) {
+  for (const finding of server.findings) {
+    console.log(server.name, finding.severity, finding.code, finding.message);
+  }
+}
+
+// Audit every known client config on this machine
+const reports = auditAllClients();
+```
+
+Other exports include `KNOWN_CLIENT_IDS`, `defaultClients`, `redactSecretsInString`, `estimateTokens`, `probeStdioServer`, and `probeRemoteServer`.
+
+## Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | No errors found (warnings alone do not fail the run) |
+| `1` | Errors found (config errors, error-severity findings, or failed probes on enabled servers); invalid CLI options also exit `1` |
+
+With `--json`, the exit code is always `0` unless `--strict` is also set, in which case errors exit `1` as above. This makes `--json --strict` the combination to use in CI when you want both a machine-readable report and a failing build.
 
 ## License
 
