@@ -10,6 +10,7 @@ const { execFileSync } = require('node:child_process');
 
 const {
   auditConfigFile,
+  auditAllClients,
   defaultClients,
   stripJsonc,
   parseTomlValue,
@@ -1094,3 +1095,452 @@ test('passwords starting with my- or your- are hidden and percent-encoded URLs a
     });
   });
 });
+
+test('auditConfigFile discovers Claude Code per-project mcpServers, respects disabledMcpServers, and blocks prototype keys', () =>
+  withTempDir('mcp-doctor-claude-projects-', async (dir, write) => {
+    const projectSecret = 'ghp_' + 'projectsecret1234567890';
+    const file = write(
+      '.claude.json',
+      JSON.stringify({
+        mcpServers: {
+          globalSrv: { command: 'node', args: [] }
+        },
+        projects: {
+          '/work/app-a': {
+            mcpServers: {
+              localTool: { command: 'npx', args: ['-y', '@example/a'], env: { GH_TOKEN: projectSecret } },
+              mutedTool: { command: 'node', args: [] }
+            },
+            disabledMcpServers: ['mutedTool']
+          },
+          '/work/app-b': {
+            mcpServers: {
+              localTool: { command: 'node', args: [] }
+            }
+          },
+          '__proto__': {
+            mcpServers: {
+              polluted: { command: 'node', args: [] }
+            }
+          }
+        }
+      })
+    );
+
+    const report = auditConfigFile(file, { platform: 'win32' });
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes(projectSecret), false);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(report.servers.length, 4);
+
+    const globalSrv = report.servers.find((s) => s.name === 'globalSrv');
+    assert.equal(globalSrv.projectPath, undefined);
+    assert.equal(globalSrv.disabled, false);
+
+    const appALocal = report.servers.find((s) => s.name === 'localTool' && s.projectPath === '/work/app-a');
+    assert.ok(appALocal);
+    assert.equal(appALocal.disabled, false);
+    assert.ok(appALocal.findings.some((f) => f.code === 'WIN_CMD_WRAPPER'));
+    assert.ok(appALocal.findings.some((f) => f.code === 'HARDCODED_SECRET'));
+
+    const appAMuted = report.servers.find((s) => s.name === 'mutedTool' && s.projectPath === '/work/app-a');
+    assert.ok(appAMuted);
+    assert.equal(appAMuted.disabled, true);
+
+    const appBLocal = report.servers.find((s) => s.name === 'localTool' && s.projectPath === '/work/app-b');
+    assert.ok(appBLocal);
+    assert.equal(appBLocal.findings.length, 0);
+
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, '--file', file, '--server', 'localTool'],
+      { encoding: 'utf8' }
+    ).catch((err) => err);
+    assert.match(stdout, /localTool \[\/work\/app-a\]/);
+    assert.match(stdout, /localTool \[\/work\/app-b\]/);
+  }));
+
+test('probeStdioServer rejects tools/list replies without a tools array', async () =>
+  withTempDir('mcp-doctor-badtools-', async (dir, write) => {
+    const server = write(
+      'bad-tools.cjs',
+      [
+        "const readline = require('node:readline');",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'bad', version: '1.0.0' }, capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { status: 'ok' } }) + '\\n');",
+        "  }",
+        "});"
+      ].join('\n')
+    );
+
+    const res = await probeStdioServer({ command: process.execPath, args: [server], timeoutMs: 3000 });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /tools\/list result/);
+  }));
+
+test('auditConfigFile and auditAllClients restrict projects.<path>.mcpServers to Claude Code configs', () =>
+  withTempDir('mcp-doctor-non-claude-projects-', (dir, write) => {
+    const payload = JSON.stringify({
+      mcpServers: {
+        rootSrv: { command: 'node', args: [] }
+      },
+      projects: {
+        '/work/app-a': {
+          mcpServers: {
+            projectOnly: { command: 'node', args: [] }
+          }
+        }
+      }
+    });
+
+    const genericJson = write('diagnostic-config.json', payload);
+    const cursorJson = write('cursor.json', payload);
+    const claudeJson = write('.claude.json', payload);
+
+    const genericReport = auditConfigFile(genericJson, { platform: 'linux' });
+    assert.deepEqual(genericReport.servers.map((s) => s.name), ['rootSrv']);
+
+    const customClientReports = auditAllClients({
+      platform: 'linux',
+      clients: [
+        { id: 'cursor', name: 'Cursor', format: 'json', path: cursorJson },
+        { id: 'claude-code', name: 'Claude Code', format: 'json', path: claudeJson }
+      ]
+    });
+    assert.deepEqual(customClientReports[0].servers.map((s) => s.name), ['rootSrv']);
+    assert.equal(customClientReports[1].servers.length, 2);
+    assert.ok(customClientReports[1].servers.some((s) => s.name === 'projectOnly' && s.projectPath === '/work/app-a'));
+  }));
+
+test('CLI restricts stdio and remote HTTP probes to the selected project and runs stdio in that project cwd', async () =>
+  withTempDir('mcp-doctor-project-isolation-', async (dir, write) => {
+    const projectA = path.join(dir, 'project-a');
+    const projectB = path.join(dir, 'project-b');
+    fs.mkdirSync(projectA);
+    fs.mkdirSync(projectB);
+
+    const markerA = path.join(projectA, 'ran-a.txt');
+    const markerB = path.join(projectB, 'ran-b.txt');
+    const stdioScript = write(
+      'srv.cjs',
+      [
+        "const fs = require('node:fs');",
+        "const readline = require('node:readline');",
+        'const marker = process.argv[2];',
+        'fs.writeFileSync(marker, process.cwd());',
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'scoped', version: '1.0.0' }, capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }) + '\\n');",
+        '  }',
+        '});'
+      ].join('\n')
+    );
+
+    const stdioConfig = write(
+      '.claude.json',
+      JSON.stringify({
+        projects: {
+          [projectA]: {
+            mcpServers: { shared: { command: process.execPath, args: [stdioScript, markerA] } }
+          },
+          [projectB]: {
+            mcpServers: { shared: { command: process.execPath, args: [stdioScript, markerB] } }
+          }
+        }
+      })
+    );
+
+    // Static audit keeps the full inventory across both projects.
+    const { stdout: auditOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, '--file', stdioConfig, '--server', 'shared', '--json'],
+      { cwd: projectA, encoding: 'utf8' }
+    );
+    const auditServers = JSON.parse(auditOut)[0].servers;
+    assert.equal(auditServers.length, 2);
+
+    // Probing from projectA only spawns projectA's server and sets cwd to projectA.
+    const { stdout: probeAOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, '--file', stdioConfig, '--probe', '--server', 'shared', '--json'],
+      { cwd: projectA, encoding: 'utf8' }
+    );
+    const probeAServers = JSON.parse(probeAOut)[0].servers;
+    const srvA = probeAServers.find((s) => s.projectPath === projectA);
+    const srvB = probeAServers.find((s) => s.projectPath === projectB);
+    assert.equal(srvA.probe.ok, true);
+    assert.equal(fs.realpathSync(fs.readFileSync(markerA, 'utf8')), fs.realpathSync(projectA));
+    assert.deepEqual(srvB.probe, { skipped: true, reason: 'other-project' });
+    assert.equal(fs.existsSync(markerB), false);
+
+    // Explicit --project from outside selects projectB only.
+    fs.rmSync(markerA);
+    const { stdout: probeBOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, '--file', stdioConfig, '--project', projectB, '--probe', '--server', 'shared', '--json'],
+      { cwd: dir, encoding: 'utf8' }
+    );
+    const probeBServers = JSON.parse(probeBOut)[0].servers;
+    assert.deepEqual(probeBServers.find((s) => s.projectPath === projectA).probe, { skipped: true, reason: 'other-project' });
+    assert.equal(probeBServers.find((s) => s.projectPath === projectB).probe.ok, true);
+    assert.equal(fs.realpathSync(fs.readFileSync(markerB, 'utf8')), fs.realpathSync(projectB));
+    assert.equal(fs.existsSync(markerA), false);
+
+    // Remote HTTP probing also skips non-selected projects and never sends their headers.
+    const hits = [];
+    await withHttpServer(
+      (req, res) => {
+        hits.push({ url: req.url, token: req.headers['x-project-token'] || '' });
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          const msg = JSON.parse(body || '{}');
+          if (msg.method === 'initialize') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'http-scoped', version: '1.0.0' }, capabilities: { tools: {} } } }));
+          } else if (msg.method === 'tools/list') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }));
+          } else {
+            res.writeHead(202).end();
+          }
+        });
+      },
+      async (port) => {
+        const httpConfig = path.join(projectA, '.claude.json');
+        fs.writeFileSync(
+          httpConfig,
+          JSON.stringify({
+            projects: {
+              [projectA]: {
+                mcpServers: {
+                  shared: { url: `http://127.0.0.1:${port}/a`, headers: { 'x-project-token': 'alpha-tok' } }
+                }
+              },
+              [projectB]: {
+                mcpServers: {
+                  shared: { url: `http://127.0.0.1:${port}/b`, headers: { 'x-project-token': 'beta-tok' } }
+                }
+              }
+            }
+          })
+        );
+        const { stdout: httpOut } = await execFileAsync(
+          process.execPath,
+          [CLI_PATH, '--file', httpConfig, '--probe-remote', '--server', 'shared', '--json'],
+          { cwd: projectA, encoding: 'utf8' }
+        );
+        const httpServers = JSON.parse(httpOut)[0].servers;
+        assert.equal(httpServers.find((s) => s.projectPath === projectA).probe.ok, true);
+        assert.deepEqual(httpServers.find((s) => s.projectPath === projectB).probe, { skipped: true, reason: 'other-project' });
+        assert.ok(hits.length > 0);
+        assert.ok(hits.every((h) => h.url === '/a' && h.token === 'alpha-tok'));
+      }
+    );
+  }));
+
+test('CLI --server keeps nested project scope in stdio and HTTP probes and matches Windows 8.3 short paths', async () =>
+  withTempDir('mcp-doctor-nested-8dot3-', async (dir, write) => {
+    const parentDir = path.join(dir, 'parent');
+    const nestedDir = path.join(parentDir, 'nested-child-project');
+    fs.mkdirSync(nestedDir, { recursive: true });
+
+    const parentMarker = path.join(parentDir, 'parent-ran.txt');
+    const stdioScript = write(
+      'nested-srv.cjs',
+      [
+        "const fs = require('node:fs');",
+        "const readline = require('node:readline');",
+        'if (process.argv[2]) fs.writeFileSync(process.argv[2], process.cwd());',
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'nested', version: '1.0.0' }, capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }) + '\\n');",
+        '  }',
+        '});'
+      ].join('\n')
+    );
+
+    const nestedStdioCfg = write(
+      '.claude.json',
+      JSON.stringify({
+        projects: {
+          [parentDir]: {
+            mcpServers: { parentOnly: { command: process.execPath, args: [stdioScript, parentMarker] } }
+          },
+          [nestedDir]: {
+            mcpServers: { childOnly: { command: process.execPath, args: [stdioScript] } }
+          }
+        }
+      })
+    );
+
+    // Filtering --server parentOnly from inside nestedDir (or with --project nestedDir) must not fall back to parentDir.
+    for (const [cwd, extraArgs] of [[nestedDir, []], [dir, ['--project', nestedDir]]]) {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [CLI_PATH, '--file', nestedStdioCfg, ...extraArgs, '--probe', '--server', 'parentOnly', '--json'],
+        { cwd, encoding: 'utf8' }
+      );
+      const servers = JSON.parse(stdout)[0].servers;
+      assert.equal(servers.length, 1);
+      assert.deepEqual(servers[0].probe, { skipped: true, reason: 'other-project' });
+      assert.equal(fs.existsSync(parentMarker), false);
+    }
+
+    // Even an empty nested project entry keeps parentOnly out of scope when filtering by --server.
+    const emptyChildCfg = path.join(parentDir, '.claude.json');
+    fs.writeFileSync(
+      emptyChildCfg,
+      JSON.stringify({
+        projects: {
+          [parentDir]: {
+            mcpServers: { parentOnly: { command: process.execPath, args: [stdioScript, parentMarker] } }
+          },
+          [nestedDir]: { mcpServers: {} }
+        }
+      })
+    );
+    const { stdout: emptyChildOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, '--file', emptyChildCfg, '--probe', '--server', 'parentOnly', '--json'],
+      { cwd: nestedDir, encoding: 'utf8' }
+    );
+    assert.deepEqual(JSON.parse(emptyChildOut)[0].servers[0].probe, { skipped: true, reason: 'other-project' });
+    assert.equal(fs.existsSync(parentMarker), false);
+
+    // Same scope isolation applies to --probe-remote with --server.
+    let remoteHits = 0;
+    await withHttpServer(
+      (req, res) => {
+        remoteHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+      },
+      async (port) => {
+        const httpCfg = path.join(nestedDir, '.claude.json');
+        fs.writeFileSync(
+          httpCfg,
+          JSON.stringify({
+            projects: {
+              [parentDir]: {
+                mcpServers: {
+                  parentOnly: { url: `http://127.0.0.1:${port}/parent`, headers: { Authorization: 'Bearer p-tok' } }
+                }
+              },
+              [nestedDir]: {
+                mcpServers: {
+                  childOnly: { url: `http://127.0.0.1:${port}/child` }
+                }
+              }
+            }
+          })
+        );
+        for (const [cwd, extraArgs] of [[nestedDir, []], [dir, ['--project', nestedDir]]]) {
+          const { stdout } = await execFileAsync(
+            process.execPath,
+            [CLI_PATH, '--file', httpCfg, ...extraArgs, '--probe-remote', '--server', 'parentOnly', '--json'],
+            { cwd, encoding: 'utf8' }
+          );
+          assert.deepEqual(JSON.parse(stdout)[0].servers[0].probe, { skipped: true, reason: 'other-project' });
+        }
+        assert.equal(remoteHits, 0);
+      }
+    );
+
+    if (process.platform === 'win32') {
+      const shortNested = execFileSync('cmd.exe', ['/c', `for %I in ("${nestedDir}") do @echo %~sI`], {
+        windowsVerbatimArguments: true,
+        encoding: 'utf8'
+      }).trim();
+      if (shortNested && shortNested.toLowerCase() !== nestedDir.toLowerCase()) {
+        const shortCfg = path.join(dir, 'short', '.claude.json');
+        fs.mkdirSync(path.dirname(shortCfg));
+        fs.writeFileSync(
+          shortCfg,
+          JSON.stringify({
+            projects: {
+              [shortNested]: {
+                mcpServers: { childOnly: { command: process.execPath, args: [stdioScript] } }
+              }
+            }
+          })
+        );
+        const { stdout: longCwdOut } = await execFileAsync(
+          process.execPath,
+          [CLI_PATH, '--file', shortCfg, '--probe', '--json'],
+          { cwd: nestedDir, encoding: 'utf8' }
+        );
+        assert.equal(JSON.parse(longCwdOut)[0].servers[0].probe.ok, true);
+
+        const longCfg = path.join(dir, 'long', '.claude.json');
+        fs.mkdirSync(path.dirname(longCfg));
+        fs.writeFileSync(
+          longCfg,
+          JSON.stringify({
+            projects: {
+              [nestedDir]: {
+                mcpServers: { childOnly: { command: process.execPath, args: [stdioScript] } }
+              }
+            }
+          })
+        );
+        const { stdout: shortCwdOut } = await execFileAsync(
+          process.execPath,
+          [CLI_PATH, '--file', longCfg, '--probe', '--json'],
+          { cwd: shortNested, encoding: 'utf8' }
+        );
+        assert.equal(JSON.parse(shortCwdOut)[0].servers[0].probe.ok, true);
+      }
+    }
+  }));
+
+test('CLI passive audit without probe flags does not resolve project directories on disk', async () =>
+  withTempDir('mcp-doctor-passive-no-realpath-', async (dir, write) => {
+    const histA = path.join(dir, 'hist-a');
+    const histB = path.join(dir, 'hist-b');
+    const cfg = write(
+      '.claude.json',
+      JSON.stringify({
+        projects: {
+          [histA]: { mcpServers: {} },
+          [histB]: { mcpServers: {} }
+        }
+      })
+    );
+    const preload = write(
+      'preload-passive.cjs',
+      [
+        "const fs = require('node:fs');",
+        'let calls = 0;',
+        'const track = (fn) => function (...args) {',
+        "  if (String(args[0] || '').includes('hist-')) calls += 1;",
+        '  return fn.apply(this, args);',
+        '};',
+        'const orig = fs.realpathSync;',
+        'const wrapped = track(orig);',
+        'wrapped.native = track(orig.native);',
+        'fs.realpathSync = wrapped;',
+        'process.on("beforeExit", () => { process.stderr.write("REALPATH_CALLS=" + calls + "\\n"); });'
+      ].join('\n')
+    );
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      ['-r', preload, CLI_PATH, '--file', cfg, '--json'],
+      { cwd: dir, encoding: 'utf8' }
+    );
+    assert.deepEqual(JSON.parse(stdout)[0].servers, []);
+    assert.match(stderr, /REALPATH_CALLS=0\b/);
+  }));

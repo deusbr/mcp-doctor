@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { version: PKG_VERSION } = require('../package.json');
 const { KNOWN_CLIENT_IDS, auditAllClients, auditConfigFile } = require('../lib/audit.cjs');
@@ -42,6 +43,7 @@ function parseArgs(argv) {
     tokenBudget: DEFAULT_TOKEN_BUDGET,
     includeDisabled: false,
     file: null,
+    project: null,
     clients: [],
     servers: [],
     help: false,
@@ -79,6 +81,10 @@ function parseArgs(argv) {
     else if (flag === '--file') {
       const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
       args.file = path.resolve(value);
+      i = nextIndex;
+    } else if (flag === '--project') {
+      const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
+      args.project = path.resolve(value);
       i = nextIndex;
     } else if (flag === '--timeout') {
       const { value, nextIndex } = readOptionValue(i, flag, inlineValue);
@@ -120,6 +126,7 @@ function printHelp() {
       '',
       'Options:',
       '  --file <path>          Audit a single JSON or TOML MCP config file',
+      '  --project <path>       Project directory for probing project-scoped entries (default: cwd)',
       `  --client <id[,id...]>  Filter clients (${KNOWN_CLIENT_IDS.join(', ')})`,
       '  --server <name[,...]>  Filter MCP server entries by name',
       '  --probe                Run live stdio initialize + tools/list handshakes',
@@ -161,6 +168,48 @@ function appendTokenBloatFinding(srv, tokenBudget) {
   }
 }
 
+function normalizeProjectPath(targetPath) {
+  const resolved = path.resolve(String(targetPath || ''));
+  let canonical = resolved;
+  const realpath = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+  try {
+    canonical = realpath(resolved);
+  } catch {}
+  const parsed = path.parse(canonical);
+  if (canonical.length > parsed.root.length && canonical.endsWith(path.sep)) {
+    canonical = canonical.slice(0, -1);
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function isPathWithin(childNorm, parentNorm) {
+  if (childNorm === parentNorm) return true;
+  const rel = path.relative(parentNorm, childNorm);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function selectProjectScopePaths(report, targetDir) {
+  const targetNorm = normalizeProjectPath(targetDir);
+  const candidates = [];
+  if (Array.isArray(report && report._projectPaths)) {
+    candidates.push(...report._projectPaths);
+  }
+  for (const srv of (report && report.servers) || []) {
+    if (typeof srv.projectPath === 'string') candidates.push(srv.projectPath);
+  }
+  const matches = [];
+  for (const projPath of candidates) {
+    if (typeof projPath !== 'string' || !path.isAbsolute(projPath)) continue;
+    const norm = normalizeProjectPath(projPath);
+    if (isPathWithin(targetNorm, norm)) {
+      matches.push(norm);
+    }
+  }
+  if (matches.length === 0) return new Set();
+  const maxLen = Math.max(...matches.map((m) => m.length));
+  return new Set(matches.filter((m) => m.length === maxLen));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.version) {
@@ -172,9 +221,28 @@ async function main() {
     return;
   }
 
-  let reports = args.file
-    ? [{ id: 'custom', name: 'Custom File', ...auditConfigFile(args.file) }]
-    : auditAllClients({ clientIds: args.clients });
+  const fileClientId = args.clients.length === 1 ? args.clients[0] : undefined;
+  let reports;
+  if (args.file) {
+    const audited = auditConfigFile(args.file, { clientId: fileClientId });
+    const customReport = { id: 'custom', name: 'Custom File', ...audited };
+    if (Array.isArray(audited._projectPaths)) {
+      Object.defineProperty(customReport, '_projectPaths', {
+        value: audited._projectPaths,
+        enumerable: false,
+        configurable: true
+      });
+    }
+    reports = [customReport];
+  } else {
+    reports = auditAllClients({ clientIds: args.clients });
+  }
+
+  // Resolve the active project scope only when probing, before --server narrows the inventory.
+  const selectedByReport =
+    args.probe || args.probeRemote
+      ? reports.map((r) => selectProjectScopePaths(r, args.project || process.cwd()))
+      : null;
 
   if (args.servers.length > 0) {
     const serverSet = new Set(args.servers.map((s) => s.toLowerCase()));
@@ -185,11 +253,23 @@ async function main() {
   }
 
   if (args.probe || args.probeRemote) {
-    for (const report of reports) {
+    for (let i = 0; i < reports.length; i += 1) {
+      const report = reports[i];
+      const selectedProjectNorms = selectedByReport[i];
       for (const srv of report.servers) {
         if (srv.disabled && !args.includeDisabled) {
           srv.probe = { skipped: true, reason: 'disabled' };
           continue;
+        }
+        if (srv.projectPath !== undefined) {
+          const isSelected =
+            typeof srv.projectPath === 'string' &&
+            path.isAbsolute(srv.projectPath) &&
+            selectedProjectNorms.has(normalizeProjectPath(srv.projectPath));
+          if (!isSelected) {
+            srv.probe = { skipped: true, reason: 'other-project' };
+            continue;
+          }
         }
         const targetCmd = srv._probeUrl || srv._probeCommand || srv.command;
         const isRemoteUrl = Boolean(targetCmd && /^(?:https?|wss?):\/\//i.test(targetCmd));
@@ -215,6 +295,7 @@ async function main() {
             command: srv._probeCommand || srv.command,
             args: srv._probeArgs || srv.args,
             env: srv._probeEnv || {},
+            ...(typeof srv.projectPath === 'string' && srv.projectPath ? { cwd: srv.projectPath } : {}),
             timeoutMs: args.timeoutMs
           });
           appendTokenBloatFinding(srv, args.tokenBudget);
@@ -238,7 +319,8 @@ async function main() {
     }
     for (const srv of r.servers) {
       const tag = srv.disabled ? ' [DISABLED]' : '';
-      console.log(`  - ${srv.name}${tag}: ${srv.command}`);
+      const scope = srv.projectPath ? ` [${srv.projectPath}]` : '';
+      console.log(`  - ${srv.name}${scope}${tag}: ${srv.command}`);
       for (const f of srv.findings) {
         if (f.severity === 'error' && !srv.disabled) hasErrors = true;
         console.log(`    ${f.severity.toUpperCase()} [${f.code}]: ${f.message}`);

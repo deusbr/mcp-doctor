@@ -26,5 +26,6 @@ Use this skill when debugging failing Model Context Protocol (MCP) servers, Wind
 4. Apply fixes safely:
    - Replace bare `npx` / `npm` / `pnpm` / `yarn` / `pnpx` / `bunx` and `.cmd`/`.bat` shims on Windows with `cmd` + `["/c", "<command>", ...]`, and prefer absolute binary paths over relative paths (`RELATIVE_COMMAND_PATH`).
    - Move plaintext API keys, Bearer tokens, or database/URL credentials out of `env`, `headers`, `http_headers`, `args`, or URLs into environment references or secure vaults, and upgrade non-loopback `http://` / `ws://` endpoints to `https://` / `wss://`.
+   - For Claude Code (`~/.claude.json`), check both root `mcpServers` and per-project `projects.<path>.mcpServers` (honoring `disabledMcpServers`). Use `--project <path>` or run from the project directory when probing project-scoped servers so other projects are skipped safely.
    - Use `--strict --json` in CI gates to fail with exit code `1` on configuration errors or failed probes.
    - Prune or split high-token MCP servers when `SCHEMA_TOKEN_BLOAT` / `estimatedSchemaTokens` inflates startup context.
